@@ -7,7 +7,7 @@ import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
 
-data class SpTrack(val artist: String, val title: String, val durationSec: Int? = null)
+data class SpTrack(val artist: String, val title: String, val durationSec: Int? = null, val album: String = "")
 
 data class SpList(val name: String, val tracks: List<SpTrack>, val isList: Boolean)
 
@@ -128,8 +128,11 @@ object Spotify {
         return if (seconds in 20L..3600L) seconds.toInt() else null
     }
 
-    private fun trackOf(t: JSONObject): SpTrack =
-        SpTrack(artistsOf(t), t.optString("name"), secondsFrom(t.optLong("duration_ms", 0L)))
+    private fun trackOf(t: JSONObject, albumName: String? = null): SpTrack =
+        SpTrack(
+            artistsOf(t), t.optString("name"), secondsFrom(t.optLong("duration_ms", 0L)),
+            albumName ?: t.optJSONObject("album")?.optString("name").orEmpty(),
+        )
 
     private fun viaApi(type: String, id: String, clientId: String, clientSecret: String): SpList {
         val headers = mapOf("Authorization" to "Bearer " + token(clientId, clientSecret))
@@ -146,7 +149,7 @@ object Spotify {
                 var page: JSONObject? = a.getJSONObject("tracks")
                 while (page != null) {
                     val items = page.getJSONArray("items")
-                    for (i in 0 until items.length()) out.add(trackOf(items.getJSONObject(i)))
+                    for (i in 0 until items.length()) out.add(trackOf(items.getJSONObject(i), a.optString("name")))
                     page = if (page.isNull("next")) null else get(page.getString("next"))
                 }
                 SpList(a.optString("name"), out, true)
@@ -203,7 +206,8 @@ object Spotify {
         var artist = artistsOf(entity)
         if (artist.isBlank()) artist = entity.optString("subtitle").replace(' ', ' ').trim()
         if (title.isBlank()) throw IOException("Couldn't read the song name")
-        return SpList(title, listOf(SpTrack(artist, title)), false)
+        val album = entity.optJSONObject("album")?.optString("name").orEmpty()
+        return SpList(title, listOf(SpTrack(artist, title, null, album)), false)
     }
 
     /** Depth-first search for the first JSON object that has [key]. */

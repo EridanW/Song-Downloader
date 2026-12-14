@@ -21,7 +21,8 @@ import java.util.concurrent.Executors
  *
  * How a song gets from a link to your Music folder:
  *   1. yt-dlp (bundled) downloads the audio into a temporary folder and converts it with ffmpeg.
- *   2. Each finished file is copied into Music/songdl (see Storage) and the temporary copy deleted.
+ *   2. Each finished file is named "Title - Artist", sorted into Music/songdl/<Artist>/<Album or Playlist>
+ *      (see Library for the rules and Storage for saving) and the temporary copy deleted.
  * Spotify links are first turned into a list of "Artist - Title", and each one is searched on
  * YouTube Music (the same idea spotDL uses).
  */
@@ -145,8 +146,14 @@ object Engine {
     @Volatile private var saved = 0
     @Volatile private var skipped = 0
     @Volatile private var hadErrors = false
-    private val copied = HashSet<String>()
     private val failedSongs = ArrayList<String>()
+
+    /** A finished download waiting in the temporary folder, and what we know about the song. */
+    private class Rec(val file: File, val meta: Meta, val playlist: String?)
+
+    private val records = ArrayList<Rec>()
+    @Volatile private var spotifyMeta: Meta? = null
+    private lateinit var index: Library.Index
 
     fun start(application: Application, text: String, format: AudioFormat, quality: Quality) {
         val cur = ui
@@ -163,7 +170,9 @@ object Engine {
         saved = 0
         skipped = 0
         hadErrors = false
-        copied.clear()
+        synchronized(records) { records.clear() }
+        spotifyMeta = null
+        index = Library.Index(File(application.filesDir, "library.json"))
         synchronized(logBuf) { logBuf.clear() }
         synchronized(failedSongs) { failedSongs.clear() }
         update {
@@ -225,11 +234,12 @@ object Engine {
     private fun doYoutube(url: String) {
         update { it.copy(status = "Fetching info...", indeterminate = true, now = url) }
         resetCurrent()
-        val template = jobDir.path + "/%(playlist_title&{}/|)s%(artist,uploader)s - %(title)s.%(ext)s"
+        val template = jobDir.path + "/%(artist,uploader).60s - %(title).100s [%(id)s].%(ext)s"
         // A YouTube "Mix" (list=RD...) never ends, so for those only take the one video.
         val oneVideoOnly = Regex("[?&]list=RD").containsMatchIn(url) && url.contains("v=")
-        val n = download(listOf(url), template, single = false, noPlaylist = oneVideoOnly)
-        if (n == 0 && !cancelled) {
+        val recs = download(listOf(url), template, single = false, noPlaylist = oneVideoOnly)
+        placeYoutube(recs, single = false)
+        if (recs.isEmpty() && !cancelled) {
             hadErrors = true
             log("Nothing could be downloaded from: $url")
         }
@@ -238,9 +248,10 @@ object Engine {
     private fun doSearch(query: String) {
         update { it.copy(status = "Searching YouTube Music...", indeterminate = true, now = query) }
         resetCurrent()
-        val template = jobDir.path + "/%(artist,uploader)s - %(title)s.%(ext)s"
-        val n = download(searchTargets(query), template, single = true, noPlaylist = false)
-        if (n == 0 && !cancelled) {
+        val template = jobDir.path + "/%(artist,uploader).60s - %(title).100s [%(id)s].%(ext)s"
+        val recs = download(searchTargets(query), template, single = true, noPlaylist = false)
+        placeYoutube(recs, single = true)
+        if (recs.isEmpty() && !cancelled) {
             hadErrors = true
             log("No result for: $query")
         }
@@ -264,35 +275,110 @@ object Engine {
             return
         }
         totalUnits += (list.tracks.size - 1).toDouble()
-        val folder = if (list.isList) Links.sanitize(list.name) else null
         val total = list.tracks.size
+        val metas = list.tracks.map { Meta(it.artist, it.title, it.album) }
+        // One artist -> Artist/Playlist. Several artists -> Playlist. A single song -> Artist/Album.
+        val listDir = if (list.isList) Library.dirForList(list.name, metas) else null
+        val template = jobDir.path + "/%(id)s.%(ext)s"
 
         for ((i, t) in list.tracks.withIndex()) {
             if (cancelled) return
-            val label = if (t.artist.isBlank()) t.title else t.artist + " - " + t.title
+            val label = if (t.artist.isBlank()) t.title else t.title + " - " + t.artist
             update { it.copy(now = "Song ${i + 1} of $total: $label") }
             resetCurrent()
             pushProgress()
 
-            val baseName = if (list.isList) {
-                (i + 1).toString().padStart(2, '0') + " - " + label
-            } else {
-                label
-            }
-            val dir = if (folder != null) jobDir.path + "/" + esc(folder) else jobDir.path
-            val template = dir + "/" + esc(Links.sanitize(baseName)) + ".%(ext)s"
+            val meta = metas[i]
+            val dir = listDir ?: Library.dirForSingle(meta)
 
-            val match = matchOnYoutube(t)
+            // Already saved earlier (anywhere in the library)? Then skip the search and download.
+            if (alreadyHave(meta, dir)) {
+                skipped++
+                log("Already in your library: $label")
+                unitsDone += 1.0
+                pushProgress()
+                continue
+            }
+
+            val match = matchOnYoutube(t, label)
             if (cancelled) return
             if (match == null) {
                 failSong(label, "no confident match on YouTube, skipped so a wrong song isn't saved")
             } else {
                 val url = "https://www.youtube.com/watch?v=" + match.id
-                val n = download(listOf(url), template, single = false, noPlaylist = true)
-                if (n == 0 && !cancelled) failSong(label, "the download failed")
+                spotifyMeta = meta
+                val recs = try {
+                    download(listOf(url), template, single = false, noPlaylist = true)
+                } finally {
+                    spotifyMeta = null
+                }
+                for (r in recs) place(r, dir)
+                if (recs.isEmpty() && !cancelled) failSong(label, "the download failed")
             }
             unitsDone += 1.0
             pushProgress()
+        }
+    }
+
+    // ------------------------------------------------------- naming and sorting
+
+    /** True if this song is already in Music/songdl, either per the JSON index or at its exact path. */
+    private fun alreadyHave(meta: Meta, dir: String): Boolean {
+        val ext = fmt.ext
+        val key = Library.key(meta, ext)
+        val old = index.get(key)
+        if (old != null) {
+            if (Storage.exists(app, old.dir, old.file)) return true
+            index.remove(key) // the file was deleted since, so download it again
+        }
+        return Storage.exists(app, dir, Library.fileName(meta, ext))
+    }
+
+    /**
+     * Saves one finished song as Music/songdl/[dir]/Title - Artist.ext and notes it in the index.
+     * A song that is already in the library is not saved a second time.
+     */
+    private fun place(r: Rec, dir: String) {
+        val ext = r.file.extension.lowercase()
+        val name = Library.fileName(r.meta, ext)
+        val key = Library.key(r.meta, ext)
+        try {
+            if (r.meta.title.isNotBlank() && alreadyHave(r.meta, dir)) {
+                skipped++
+                log("Already in your library: $name")
+                return
+            }
+            val isNew = Storage.saveToMusic(app, r.file, dir, name)
+            index.put(key, Library.Entry(dir, name, r.meta.title, r.meta.artist, r.meta.album))
+            if (isNew) {
+                saved++
+                val count = saved
+                update { it.copy(saved = count, now = "Saved: $dir/$name") }
+            } else {
+                skipped++
+            }
+        } catch (t: Throwable) {
+            hadErrors = true
+            log("Couldn't save $name: ${t.message}")
+        } finally {
+            r.file.delete()
+        }
+    }
+
+    /**
+     * Sorts finished YouTube downloads: a playlist goes to Artist/Playlist (one artist) or Playlist
+     * (several artists); a single video goes to Artist/Album (or Artist/Singles).
+     * A playlist is sorted once it has finished, because the artists must all be known first.
+     */
+    private fun placeYoutube(recs: List<Rec>, single: Boolean) {
+        if (recs.isEmpty()) return
+        val lists = if (single) emptyMap() else recs.filter { it.playlist != null }.groupBy { it.playlist.orEmpty() }
+        for ((name, group) in lists) {
+            val dir = Library.dirForList(name, group.map { it.meta })
+            for (r in group) place(r, dir)
+        }
+        for (r in recs) {
+            if (single || r.playlist == null) place(r, Library.dirForSingle(r.meta))
         }
     }
 
@@ -308,13 +394,31 @@ object Engine {
      * Finds the YouTube video that really is this Spotify song. Tries a few searches, and only
      * accepts a result whose title, artist and length fit (see Matcher). Returns null otherwise.
      */
-    private fun matchOnYoutube(t: SpTrack): Cand? {
+    private fun matchOnYoutube(t: SpTrack, label: String): Cand? {
         val base = (t.artist + " " + t.title).trim()
         val queries = listOf("$base topic", "$base official audio", base)
+        val seen = LinkedHashMap<String, Cand>()
         for (q in queries) {
             if (cancelled) return null
-            val picked = Matcher.pick(t, searchCandidates(q))
+            val cands = searchCandidates(q)
+            for (c in cands) seen.putIfAbsent(c.id, c)
+            val picked = Matcher.pick(t, cands)
             if (picked != null) return picked
+        }
+        // Second chance: looser rules over everything the searches found.
+        val all = seen.values.toList()
+        val loose = Matcher.pick(t, all, loose = true)
+        if (loose != null) {
+            log("Loose match: $label -> ${loose.title} (${loose.channel})")
+            return loose
+        }
+        // Say what was seen and why each result was refused, so the copied log explains the skip.
+        if (all.isEmpty()) {
+            log("  YouTube search returned nothing for: $label")
+        } else {
+            for (c in all.take(4)) {
+                log("  saw: ${c.title} | ${c.channel} | ${c.seconds ?: "?"}s -> ${Matcher.why(t, c)}")
+            }
         }
         return null
     }
@@ -347,9 +451,6 @@ object Engine {
         return found.toList()
     }
 
-    /** yt-dlp output templates treat % as special, so a literal % must be doubled. */
-    private fun esc(s: String) = s.replace("%", "%%")
-
     private fun searchTargets(q: String) = listOf(
         "https://music.youtube.com/search?q=" + URLEncoder.encode(q, "UTF-8") + "#songs",
         "ytsearch1:$q audio",
@@ -363,11 +464,12 @@ object Engine {
 
     /**
      * Runs yt-dlp on the first target that works.
-     * @return how many songs ended up in the Music folder (or were already there).
+     * @return the finished songs, still in the temporary folder, waiting to be sorted into Music.
      */
-    private fun download(targets: List<String>, template: String, single: Boolean, noPlaylist: Boolean): Int {
+    private fun download(targets: List<String>, template: String, single: Boolean, noPlaylist: Boolean): List<Rec> {
         for (target in targets) {
-            if (cancelled) return 0
+            if (cancelled) return emptyList()
+            synchronized(records) { records.clear() }
             val pid = "songdl-" + System.nanoTime()
             currentProcess = pid
 
@@ -390,8 +492,12 @@ object Engine {
             req.addOption("--newline")
             req.addOption("--no-quiet")
             req.addOption("--no-simulate")
-            // Printed once each song is completely finished, so we can save it right away.
-            req.addOption("--print", "after_move:SONGDL_DONE|%(filepath)s")
+            // Printed once each song is completely finished: where the file is, and what YouTube says it is
+            // (artist, track, album, video title, channel, playlist). Tab-separated; "NA" means missing.
+            req.addOption(
+                "--print",
+                "after_move:SONGDL_DONE\t%(filepath)s\t%(artist)s\t%(track)s\t%(album)s\t%(title)s\t%(channel,uploader)s\t%(playlist_title)s",
+            )
             if (single) req.addOption("--playlist-items", "1")
             if (noPlaylist) req.addOption("--no-playlist")
 
@@ -404,12 +510,24 @@ object Engine {
             }
             currentProcess = null
 
-            val n = flush()
-            if (cancelled) return n
-            if (failedRun && n > 0) hadErrors = true
-            if (n > 0) return n
+            val recs = takeRecords()
+            if (cancelled) return recs
+            if (failedRun && recs.isNotEmpty()) hadErrors = true
+            if (recs.isNotEmpty()) return recs
         }
-        return 0
+        return emptyList()
+    }
+
+    /** The finished songs of the last yt-dlp run, plus any file whose "done" line never reached us. */
+    private fun takeRecords(): List<Rec> {
+        val list = synchronized(records) { records.toList().also { records.clear() } }.toMutableList()
+        val known = list.map { it.file.path }.toSet()
+        val strays = jobDir.walkTopDown()
+            .filter { it.isFile && it.extension.equals(fmt.ext, ignoreCase = true) && !it.name.contains(".temp.") }
+            .filter { it.path !in known }
+            .toList()
+        for (f in strays) list.add(Rec(f, spotifyMeta ?: Library.fromFileName(f.name), null))
+        return list
     }
 
     private fun lastLines(message: String?): String {
@@ -432,8 +550,8 @@ object Engine {
             pushProgress()
             return // progress lines would flood the details box
         }
-        if (line.startsWith("SONGDL_DONE|")) {
-            flush()
+        if (line.startsWith("SONGDL_DONE\t")) {
+            recordDone(line)
             return
         }
         val item = itemRe.find(line)
@@ -460,29 +578,15 @@ object Engine {
         update { it.copy(progress = fraction, indeterminate = false, status = text) }
     }
 
-    /** Copies every finished song from the temporary folder into Music/songdl. */
-    @Synchronized
-    private fun flush(): Int {
-        var handled = 0
-        val files = jobDir.walkTopDown()
-            .filter { it.isFile && it.extension.equals(fmt.ext, ignoreCase = true) && !it.name.contains(".temp.") }
-            .filter { it.path !in copied }
-            .toList()
-        for (f in files) {
-            copied.add(f.path)
-            val sub = f.relativeTo(jobDir).parent
-            try {
-                if (Storage.saveToMusic(app, f, sub)) saved++ else skipped++
-                handled++
-                val count = saved
-                update { it.copy(saved = count, now = "Saved: " + f.nameWithoutExtension) }
-            } catch (t: Throwable) {
-                hadErrors = true
-                log("Couldn't save ${f.name}: ${t.message}")
-            }
-            f.delete()
-        }
-        return handled
+    /** Reads one "SONGDL_DONE" line (see [download]) and remembers the finished file. */
+    private fun recordDone(line: String) {
+        val p = line.split("\t")
+        if (p.size < 8) return
+        val f = File(p[1])
+        if (!f.isFile) return
+        val meta = spotifyMeta ?: Library.fromYoutube(p[2], p[3], p[4], p[5], p[6])
+        synchronized(records) { records.add(Rec(f, meta, Library.na(p[7]))) }
+        update { it.copy(now = "Downloaded: " + meta.title) }
     }
 
     private fun finishJob() {

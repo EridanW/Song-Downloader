@@ -10,18 +10,45 @@ import android.webkit.MimeTypeMap
 import java.io.File
 import java.io.IOException
 
-/** Puts finished songs into the phone's public Music folder: Music/songdl[/playlist]. */
+/** Puts finished songs into the phone's public Music folder: Music/songdl/<subdir>/<fileName>. */
 object Storage {
     const val ROOT = "songdl"
 
-    /** @return true if the file was saved, false if a file with that name was already there. */
-    fun saveToMusic(ctx: Context, src: File, subdir: String?): Boolean {
-        val rel = if (subdir.isNullOrBlank()) ROOT else "$ROOT/$subdir"
+    private fun relOf(subdir: String?) = if (subdir.isNullOrBlank()) ROOT else "$ROOT/$subdir"
+
+    /**
+     * Copies [src] to Music/songdl/[subdir]/[fileName], creating the folders if they don't exist yet.
+     * @return true if the file was saved, false if a file with that name was already there.
+     */
+    fun saveToMusic(ctx: Context, src: File, subdir: String?, fileName: String = src.name): Boolean {
+        val rel = relOf(subdir)
         return if (Build.VERSION.SDK_INT >= 29) {
-            saveWithMediaStore(ctx, src, rel)
+            saveWithMediaStore(ctx, src, rel, fileName)
         } else {
-            saveLegacy(ctx, src, rel)
+            saveLegacy(ctx, src, rel, fileName)
         }
+    }
+
+    /** Is there already a file with this name in Music/songdl/[subdir]? */
+    @Suppress("DEPRECATION")
+    fun exists(ctx: Context, subdir: String?, fileName: String): Boolean {
+        val rel = relOf(subdir)
+        if (Build.VERSION.SDK_INT < 29) {
+            return File(File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC), rel), fileName).exists()
+        }
+        return inMediaStore(ctx, Environment.DIRECTORY_MUSIC + "/" + rel + "/", fileName)
+    }
+
+    private fun inMediaStore(ctx: Context, relPath: String, fileName: String): Boolean {
+        val collection = MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+        ctx.contentResolver.query(
+            collection,
+            arrayOf(MediaStore.Audio.Media._ID),
+            MediaStore.Audio.Media.RELATIVE_PATH + "=? AND " + MediaStore.Audio.Media.DISPLAY_NAME + "=?",
+            arrayOf(relPath, fileName),
+            null,
+        )?.use { cursor -> return cursor.moveToFirst() }
+        return false
     }
 
     private fun mimeFor(ext: String): String {
@@ -35,23 +62,15 @@ object Storage {
         }
     }
 
-    private fun saveWithMediaStore(ctx: Context, src: File, rel: String): Boolean {
+    private fun saveWithMediaStore(ctx: Context, src: File, rel: String, fileName: String): Boolean {
         val resolver = ctx.contentResolver
         val collection = MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
         val relPath = Environment.DIRECTORY_MUSIC + "/" + rel + "/"
 
-        resolver.query(
-            collection,
-            arrayOf(MediaStore.Audio.Media._ID),
-            MediaStore.Audio.Media.RELATIVE_PATH + "=? AND " + MediaStore.Audio.Media.DISPLAY_NAME + "=?",
-            arrayOf(relPath, src.name),
-            null,
-        )?.use { cursor ->
-            if (cursor.moveToFirst()) return false
-        }
+        if (inMediaStore(ctx, relPath, fileName)) return false
 
         val values = ContentValues().apply {
-            put(MediaStore.Audio.Media.DISPLAY_NAME, src.name)
+            put(MediaStore.Audio.Media.DISPLAY_NAME, fileName)
             put(MediaStore.Audio.Media.MIME_TYPE, mimeFor(src.extension.lowercase()))
             put(MediaStore.Audio.Media.RELATIVE_PATH, relPath)
             put(MediaStore.Audio.Media.IS_PENDING, 1)
@@ -71,12 +90,12 @@ object Storage {
     }
 
     @Suppress("DEPRECATION")
-    private fun saveLegacy(ctx: Context, src: File, rel: String): Boolean {
+    private fun saveLegacy(ctx: Context, src: File, rel: String, fileName: String): Boolean {
         val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC), rel)
         if (!dir.exists() && !dir.mkdirs()) {
             throw IOException("Can't create ${dir.path}. Allow storage access for songdl and try again.")
         }
-        val dest = File(dir, src.name)
+        val dest = File(dir, fileName)
         if (dest.exists()) return false
         src.copyTo(dest)
         MediaScannerConnection.scanFile(ctx, arrayOf(dest.path), null, null)

@@ -3,6 +3,7 @@ package com.songdl.app
 import android.app.Application
 import android.content.Context
 import android.content.Intent
+import android.os.Build
 import android.os.PowerManager
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -35,9 +36,52 @@ object Engine {
 
     fun say(message: String, error: Boolean = false) = update { it.copy(status = message, isError = error) }
 
+    // ------------------------------------------------------------ errors and reports
+
+    private fun crashFile(ctx: Context) = File(ctx.filesDir, "crash.txt")
+
+    /** Called from the app-wide crash handler, so the error survives the app closing. */
+    fun recordCrash(ctx: Context, e: Throwable) {
+        runCatching { crashFile(ctx).writeText(e.stackTraceToString().take(8000)) }
+    }
+
+    fun dismissCrash(ctx: Context) {
+        runCatching { crashFile(ctx).delete() }
+        update { it.copy(lastCrash = "") }
+    }
+
+    /** Everything useful for a bug report, as plain text for the clipboard. */
+    fun report(ctx: Context): String {
+        val s = ui
+        val appVersion = runCatching { ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionName }
+            .getOrNull() ?: "?"
+        return buildString {
+            appendLine("songdl $appVersion")
+            appendLine("Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT}), ${Build.MANUFACTURER} ${Build.MODEL}")
+            appendLine("yt-dlp: " + s.version.ifBlank { "unknown" })
+            appendLine("Status: " + s.status)
+            appendLine("Songs saved: " + s.saved)
+            if (s.failedSongs.isNotEmpty()) {
+                appendLine()
+                appendLine("Not downloaded (${s.failedSongs.size}):")
+                for (song in s.failedSongs) appendLine(" - $song")
+            }
+            if (s.lastCrash.isNotBlank()) {
+                appendLine()
+                appendLine("Last app crash:")
+                appendLine(s.lastCrash)
+            }
+            appendLine()
+            appendLine("---- log ----")
+            for (line in s.log) appendLine(line)
+        }
+    }
+
     // ---------------------------------------------------------------- start-up
 
     fun init(app: Application) {
+        val crash = runCatching { crashFile(app).takeIf { it.exists() }?.readText() }.getOrNull().orEmpty()
+        if (crash.isNotBlank()) update { it.copy(lastCrash = crash) }
         Thread {
             try {
                 YoutubeDL.init(app)
@@ -102,6 +146,7 @@ object Engine {
     @Volatile private var skipped = 0
     @Volatile private var hadErrors = false
     private val copied = HashSet<String>()
+    private val failedSongs = ArrayList<String>()
 
     fun start(application: Application, text: String, format: AudioFormat, quality: Quality) {
         val cur = ui
@@ -120,10 +165,11 @@ object Engine {
         hadErrors = false
         copied.clear()
         synchronized(logBuf) { logBuf.clear() }
+        synchronized(failedSongs) { failedSongs.clear() }
         update {
             it.copy(
                 running = true, indeterminate = true, progress = 0f, status = "Starting...",
-                now = "", isError = false, saved = 0, log = emptyList(),
+                now = "", isError = false, saved = 0, log = emptyList(), failedSongs = emptyList(),
             )
         }
         ContextCompat.startForegroundService(application, Intent(application, DownloadService::class.java))
@@ -235,16 +281,70 @@ object Engine {
             }
             val dir = if (folder != null) jobDir.path + "/" + esc(folder) else jobDir.path
             val template = dir + "/" + esc(Links.sanitize(baseName)) + ".%(ext)s"
-            val query = if (t.artist.isBlank()) t.title else t.artist + " " + t.title
 
-            val n = download(searchTargets(query), template, single = true, noPlaylist = false)
-            if (n == 0 && !cancelled) {
-                hadErrors = true
-                log("Couldn't find: $label")
+            val match = matchOnYoutube(t)
+            if (cancelled) return
+            if (match == null) {
+                failSong(label, "no confident match on YouTube, skipped so a wrong song isn't saved")
+            } else {
+                val url = "https://www.youtube.com/watch?v=" + match.id
+                val n = download(listOf(url), template, single = false, noPlaylist = true)
+                if (n == 0 && !cancelled) failSong(label, "the download failed")
             }
             unitsDone += 1.0
             pushProgress()
         }
+    }
+
+    private fun failSong(label: String, why: String) {
+        hadErrors = true
+        synchronized(failedSongs) { failedSongs.add(label) }
+        val snapshot = synchronized(failedSongs) { failedSongs.toList() }
+        update { it.copy(failedSongs = snapshot) }
+        log("NOT DOWNLOADED: $label ($why)")
+    }
+
+    /**
+     * Finds the YouTube video that really is this Spotify song. Tries a few searches, and only
+     * accepts a result whose title, artist and length fit (see Matcher). Returns null otherwise.
+     */
+    private fun matchOnYoutube(t: SpTrack): Cand? {
+        val base = (t.artist + " " + t.title).trim()
+        val queries = listOf("$base topic", "$base official audio", base)
+        for (q in queries) {
+            if (cancelled) return null
+            val picked = Matcher.pick(t, searchCandidates(q))
+            if (picked != null) return picked
+        }
+        return null
+    }
+
+    /** Lists the top 5 YouTube results for a search without downloading anything. */
+    private fun searchCandidates(query: String): List<Cand> {
+        val found = java.util.Collections.synchronizedList(ArrayList<Cand>())
+        val pid = "songdl-s-" + System.nanoTime()
+        currentProcess = pid
+        val req = YoutubeDLRequest("ytsearch5:$query")
+        req.addOption("--flat-playlist")
+        req.addOption("--no-warnings")
+        req.addOption("--print", "SONGDL_C\t%(id)s\t%(title)s\t%(channel,uploader)s\t%(duration)s")
+        try {
+            YoutubeDL.execute(req, pid) { _, _, line ->
+                val clean = line.trimEnd('\r', '\n')
+                if (clean.startsWith("SONGDL_C\t")) {
+                    val p = clean.split("\t")
+                    if (p.size >= 5 && p[1].isNotBlank()) {
+                        val channel = if (p[3] == "NA") "" else p[3]
+                        val secs = p[4].trim().toDoubleOrNull()?.toInt()
+                        found.add(Cand(p[1], p[2], channel, secs))
+                    }
+                }
+            }
+        } catch (t: Throwable) {
+            if (!cancelled) log("search failed: " + lastLines(t.message))
+        }
+        currentProcess = null
+        return found.toList()
     }
 
     /** yt-dlp output templates treat % as special, so a literal % must be doubled. */
@@ -386,9 +486,16 @@ object Engine {
     }
 
     private fun finishJob() {
+        val failedNow = synchronized(failedSongs) { failedSongs.toList() }
+        if (failedNow.isNotEmpty()) {
+            log("---- ${failedNow.size} song(s) not downloaded ----")
+            for (s in failedNow) log(" - $s")
+        }
         val (message, error) = when {
             cancelled -> Pair("Cancelled. Songs that already finished are kept in Music > songdl.", false)
             saved > 0 && !hadErrors -> Pair("All done! $saved song(s) saved to Music > songdl.", false)
+            saved > 0 && failedNow.isNotEmpty() ->
+                Pair("Done: $saved saved, ${failedNow.size} not downloaded (listed below). Nothing else was added.", true)
             saved > 0 -> Pair("Done: $saved saved, but some items failed. Open 'Show details' to see which.", true)
             skipped > 0 && !hadErrors -> Pair("Nothing new. Those songs are already in Music > songdl.", false)
             else -> Pair("Nothing was downloaded. Check the link and your connection, then see 'Show details'.", true)

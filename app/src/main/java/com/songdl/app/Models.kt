@@ -34,6 +34,10 @@ data class UiState(
     val isError: Boolean = false,
     val log: List<String> = emptyList(),
     val version: String = "",
+    /** Songs that were skipped or failed, so the screen can list them. */
+    val failedSongs: List<String> = emptyList(),
+    /** Stack trace of the last time the app crashed (empty if it didn't). */
+    val lastCrash: String = "",
 )
 
 object Links {

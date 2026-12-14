@@ -33,7 +33,7 @@ create a Release on GitHub with that tag). The workflow then attaches the APKs t
 
 ## Using the app
 
-1. **Paste your links**, one per line, or tap **Paste**. A song name like `Daft Punk - One More Time` also works.
+1. **Paste your links**, one per line, or tap **Paste**.
    Easiest of all: in Spotify or YouTube Music tap **Share** and choose **songdl**; the link appears in the box.
 2. **Choose a format and quality.** MP3 works everywhere. M4A and Opus are smaller for the same quality.
    FLAC is lossless (big files, no quality setting). Quality numbers are kbps: Best 320, High 256, Medium 192, Low 128.
@@ -49,14 +49,48 @@ Without any setup, Spotify links read roughly the first 100 songs of a playlist.
 free app at [developer.spotify.com/dashboard](https://developer.spotify.com/dashboard) and paste its **Client ID**
 and **Client secret** under **Spotify setup** in the app. They stay on your phone.
 
-Matching a Spotify song to YouTube Music takes the top "Songs" result for `Artist Title`. It is usually right, but
-it can pick the wrong version (a live recording, a cover) for obscure tracks. Check the details log if a song
-sounds off.
+**How Spotify songs are matched:** for each song the app searches YouTube and only accepts a result whose title,
+artist and length fit the Spotify song. Covers, remixes, live versions, sped-up edits, long loops and other artists'
+songs with the same title are rejected. If nothing fits, the song is **skipped and listed under "Not downloaded"**
+rather than saving a wrong song. Re-run the playlist later (already-saved songs are skipped) or search for those
+songs by hand.
+
+### Updating the app (from your GitHub releases)
+
+The app can update itself from the newest **Release** in your GitHub repository. It checks quietly when you open it
+(at most every few hours) and shows a box at the top when a newer version exists. You can also press **Check for
+app update**. Then press **Download update**, and **Install** when it's ready. Android shows its normal install
+screen; your settings and saved songs are kept.
+
+**To publish an update:**
+1. Push your code changes to GitHub as usual.
+2. On GitHub open **Releases > Draft a new release**, click **Choose a tag**, type a new version such as `v1.0.1`
+   (higher than the last one) and choose **Create new tag**, then **Publish release**.
+   (Or from a terminal: `git tag v1.0.1 && git push --tags`.)
+3. The **Actions** tab builds the APKs and attaches them to that release in about 10 minutes.
+   The app only offers the update once the APKs are attached.
+
+Good to know:
+- The repository must be **public**. The app has no GitHub login, so it can't see private releases.
+- The first time, Android asks you to allow installs from songdl (Settings > Install unknown apps > songdl).
+- Always use a *higher* version tag than the last one (`v1.0.2` after `v1.0.1`, never reuse a tag).
+- The app picks the APK that matches your phone automatically (arm64 for most phones).
+- The version shown at the bottom of the app comes from the tag. Builds not made from a tag show `1.0.0-dev`.
+- **Update yt-dlp** is a different thing: it refreshes only the YouTube engine inside the app, not the app itself.
+- If your repository ever moves or is renamed, change `REPO` at the top of `Updater.kt`.
+
+### Copying errors and logs
+
+- **Copy log** (next to *Show details*) copies a full report: app and Android version, yt-dlp version, the songs
+  that weren't downloaded, and the whole log. Paste it into a message to report a problem.
+- **Copy this list** copies just the "Not downloaded" songs.
+- If the app ever crashes, the next time you open it a red box offers **Copy error**.
+- The details box is selectable, so you can also copy part of it by long-pressing.
 
 ### If downloads suddenly stop working
 
 YouTube changes things often. The app refreshes yt-dlp about once a day, and you can do it by hand with
-**Update downloader**. If that doesn't help, rebuild the app (a new build bundles a newer yt-dlp).
+**Update yt-dlp**. If that doesn't help, rebuild the app (a new build bundles a newer yt-dlp).
 
 ## Build it yourself
 
@@ -83,6 +117,8 @@ If Gradle can't find the yt-dlp library version, open `app/build.gradle.kts` and
 | `app/src/main/java/com/songdl/app/MainActivity.kt` | The screen |
 | `.../Engine.kt` | Runs downloads with yt-dlp, saves finished songs |
 | `.../Spotify.kt` | Reads song lists from Spotify links |
+| `.../Matcher.kt` | Checks that a YouTube result really is the Spotify song |
 | `.../Storage.kt` | Saves into Music/songdl |
+| `.../Updater.kt` | Checks GitHub Releases and installs newer APKs |
 | `.../DownloadService.kt` | Background service and progress notification |
 | `.github/workflows/android.yml` | Builds the APKs on GitHub |

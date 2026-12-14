@@ -8,6 +8,11 @@ plugins {
 // If Gradle ever can't find this version, change it to "0.17.3" (the version Seal uses).
 val ytdlpAndroid = "0.18.1"
 
+// The GitHub workflow passes these in when it builds a release (see .github/workflows/android.yml),
+// so the app knows its own version and can tell when a newer one is published.
+val appVersionName: String = (project.findProperty("appVersionName") as String?) ?: "1.0.0"
+val appVersionCode: Int = (project.findProperty("appVersionCode") as String?)?.toIntOrNull() ?: 1
+
 android {
     namespace = "com.songdl.app"
     compileSdk = 35
@@ -16,8 +21,8 @@ android {
         applicationId = "com.songdl.app"
         minSdk = 24
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = appVersionCode
+        versionName = appVersionName
     }
 
     // A fixed key kept in the repo so every GitHub build is signed the same way.

@@ -3,12 +3,14 @@
 package com.songdl.app
 
 import android.Manifest
+import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -17,6 +19,7 @@ import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -25,6 +28,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -128,6 +132,26 @@ fun SongdlTheme(content: @Composable () -> Unit) {
     MaterialTheme(colorScheme = scheme, content = content)
 }
 
+private fun copyToClipboard(context: Context, label: String, text: String) {
+    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+    cm.setPrimaryClip(ClipData.newPlainText(label, text))
+    // Android 13+ shows its own "copied" confirmation.
+    if (Build.VERSION.SDK_INT < 33) Toast.makeText(context, "Copied", Toast.LENGTH_SHORT).show()
+}
+
+@Composable
+private fun UpdateBox(content: @Composable () -> Unit) {
+    Surface(
+        color = MaterialTheme.colorScheme.primaryContainer,
+        shape = RoundedCornerShape(12.dp),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            content()
+        }
+    }
+}
+
 @Composable
 private fun SectionTitle(text: String) {
     Text(text, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
@@ -164,6 +188,8 @@ private fun Screen(
             onSharedUsed()
         }
     }
+    // Quietly look for a newer version of the app (at most every few hours).
+    LaunchedEffect(Unit) { Updater.autoCheck(context) }
     // If something failed, open the details so the reason is visible.
     LaunchedEffect(ui.running) {
         if (!ui.running && ui.isError && ui.log.isNotEmpty()) showLog = true
@@ -184,6 +210,99 @@ private fun Screen(
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
 
+        // ---- a newer version of the app is on GitHub
+        when (val update = Updater.state) {
+            is UpdateState.Available -> UpdateBox {
+                Text(
+                    "Update available: v${update.version}" + if (update.sizeMb > 0) " (${update.sizeMb} MB)" else "",
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                )
+                if (update.notes.isNotBlank()) {
+                    Text(
+                        update.notes,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                    )
+                }
+                Row {
+                    Button(enabled = !ui.running, onClick = { Updater.download(context) }) { Text("Download update") }
+                    TextButton(onClick = { Updater.dismiss() }) { Text("Later") }
+                }
+                if (ui.running) {
+                    Text(
+                        "Wait for the current download to finish first.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                    )
+                }
+            }
+            is UpdateState.Downloading -> UpdateBox {
+                Text(
+                    "Downloading v${update.version}... ${(update.progress * 100).toInt()}%",
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                )
+                LinearProgressIndicator(progress = { update.progress }, modifier = Modifier.fillMaxWidth())
+            }
+            is UpdateState.Ready -> UpdateBox {
+                Text(
+                    "v${update.version} is ready to install",
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                )
+                Text(
+                    "Your settings and saved songs stay as they are.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                )
+                if (Updater.note.isNotBlank()) {
+                    Text(
+                        Updater.note,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                    )
+                }
+                Row {
+                    Button(enabled = !ui.running, onClick = { Updater.install(context) }) { Text("Install") }
+                    TextButton(onClick = { Updater.dismiss() }) { Text("Later") }
+                }
+            }
+            is UpdateState.Failed -> UpdateBox {
+                Text(update.message, color = MaterialTheme.colorScheme.onPrimaryContainer)
+                Row {
+                    TextButton(onClick = { copyToClipboard(context, "songdl update error", update.message) }) {
+                        Text("Copy")
+                    }
+                    TextButton(onClick = { Updater.dismiss() }) { Text("Dismiss") }
+                }
+            }
+            else -> {}
+        }
+
+        // ---- the app crashed last time: let the user copy the error
+        if (ui.lastCrash.isNotBlank()) {
+            Surface(
+                color = MaterialTheme.colorScheme.errorContainer,
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        "The app closed unexpectedly last time.",
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onErrorContainer,
+                    )
+                    Row {
+                        TextButton(onClick = { copyToClipboard(context, "songdl error", Engine.report(context)) }) {
+                            Text("Copy error")
+                        }
+                        TextButton(onClick = { Engine.dismissCrash(context) }) { Text("Dismiss") }
+                    }
+                }
+            }
+        }
+
         // ---- 1. links
         SectionTitle("1.  Paste your links")
         OutlinedTextField(
@@ -193,7 +312,7 @@ private fun Screen(
             minLines = 4,
             maxLines = 8,
             enabled = !ui.running,
-            placeholder = { Text("One link per line, or a song name like:  Artist - Title") },
+            placeholder = { Text("One link per line") },
         )
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedButton(
@@ -311,10 +430,54 @@ private fun Screen(
             Text("${ui.saved} song(s) saved so far", style = MaterialTheme.typography.bodySmall)
         }
 
+        // ---- songs that were skipped or failed
+        if (ui.failedSongs.isNotEmpty()) {
+            Surface(
+                color = MaterialTheme.colorScheme.errorContainer,
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        "Not downloaded (${ui.failedSongs.size})",
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onErrorContainer,
+                    )
+                    Text(
+                        "These couldn't be matched to the right song on YouTube, so they were skipped " +
+                            "instead of saving a wrong song.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onErrorContainer,
+                    )
+                    SelectionContainer {
+                        Text(
+                            ui.failedSongs.joinToString("\n") { "- $it" },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = 220.dp)
+                                .verticalScroll(rememberScrollState()),
+                        )
+                    }
+                    TextButton(
+                        onClick = {
+                            copyToClipboard(context, "songdl not downloaded", ui.failedSongs.joinToString("\n"))
+                        },
+                    ) { Text("Copy this list") }
+                }
+            }
+        }
+
         // ---- details
         Row(verticalAlignment = Alignment.CenterVertically) {
             Checkbox(checked = showLog, onCheckedChange = { showLog = it })
             Text("Show details")
+            Spacer(modifier = Modifier.weight(1f))
+            TextButton(
+                enabled = ui.log.isNotEmpty() || ui.failedSongs.isNotEmpty() || ui.isError,
+                onClick = { copyToClipboard(context, "songdl log", Engine.report(context)) },
+            ) { Text("Copy log") }
         }
         if (showLog) {
             Surface(
@@ -322,16 +485,18 @@ private fun Screen(
                 shape = RoundedCornerShape(8.dp),
                 modifier = Modifier.fillMaxWidth(),
             ) {
-                Text(
-                    ui.log.takeLast(120).joinToString("\n").ifBlank { "Nothing yet." },
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 11.sp,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(max = 260.dp)
-                        .verticalScroll(rememberScrollState())
-                        .padding(10.dp),
-                )
+                SelectionContainer {
+                    Text(
+                        ui.log.takeLast(120).joinToString("\n").ifBlank { "Nothing yet." },
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 11.sp,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 260.dp)
+                            .verticalScroll(rememberScrollState())
+                            .padding(10.dp),
+                    )
+                }
             }
         }
 
@@ -341,15 +506,30 @@ private fun Screen(
             TextButton(
                 enabled = ui.ready && !ui.running && !ui.updating,
                 onClick = { Engine.updateDownloader(context.applicationContext as android.app.Application) },
-            ) { Text("Update downloader") }
+            ) { Text("Update yt-dlp") }
         }
-        if (ui.version.isNotBlank()) {
+        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            TextButton(
+                enabled = !ui.running &&
+                    Updater.state !is UpdateState.Checking && Updater.state !is UpdateState.Downloading,
+                onClick = { Updater.check(context, manual = true) },
+            ) {
+                Text(if (Updater.state is UpdateState.Checking) "Checking..." else "Check for app update")
+            }
+        }
+        if (Updater.state is UpdateState.UpToDate) {
             Text(
-                "yt-dlp version ${ui.version}",
+                "songdl is up to date.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
+        Text(
+            "songdl v${Updater.installedVersion(context)}" +
+                if (ui.version.isNotBlank()) "  -  yt-dlp ${ui.version}" else "",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
         Text(
             "Only download music you have the right to download. Downloading copyrighted songs may break " +
                 "YouTube's or Spotify's terms or the law where you live.",

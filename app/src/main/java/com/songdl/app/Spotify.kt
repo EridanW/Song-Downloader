@@ -7,7 +7,7 @@ import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
 
-data class SpTrack(val artist: String, val title: String)
+data class SpTrack(val artist: String, val title: String, val durationSec: Int? = null)
 
 data class SpList(val name: String, val tracks: List<SpTrack>, val isList: Boolean)
 
@@ -121,7 +121,15 @@ object Spotify {
         return names.filter { it.isNotBlank() }.joinToString(", ")
     }
 
-    private fun trackOf(t: JSONObject): SpTrack = SpTrack(artistsOf(t), t.optString("name"))
+    /** Spotify gives milliseconds; the embed page may give either. Anything odd is ignored. */
+    private fun secondsFrom(raw: Long): Int? {
+        if (raw <= 0L) return null
+        val seconds = if (raw >= 10_000L) raw / 1000L else raw
+        return if (seconds in 20L..3600L) seconds.toInt() else null
+    }
+
+    private fun trackOf(t: JSONObject): SpTrack =
+        SpTrack(artistsOf(t), t.optString("name"), secondsFrom(t.optLong("duration_ms", 0L)))
 
     private fun viaApi(type: String, id: String, clientId: String, clientSecret: String): SpList {
         val headers = mapOf("Authorization" to "Bearer " + token(clientId, clientSecret))
@@ -179,7 +187,7 @@ object Spotify {
                 val title = t.optString("title")
                 if (title.isBlank()) continue
                 val artist = t.optString("subtitle").replace(' ', ' ').trim()
-                tracks.add(SpTrack(artist, title))
+                tracks.add(SpTrack(artist, title, secondsFrom(t.optLong("duration", 0L))))
             }
             val name = holder.optString("name").ifBlank { holder.optString("title") }
             if (tracks.isEmpty()) throw IOException("The Spotify list was empty")

@@ -24,10 +24,22 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
+      # A tag like v1.0.1 becomes the app's version, so the in-app updater can tell it is newer.
+      - name: Work out the app version
+        id: ver
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            echo "name=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          else
+            echo "name=1.0.0-dev" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Build the APKs
         run: |
           chmod +x ./gradlew
-          ./gradlew :app:assembleRelease --no-daemon --stacktrace
+          ./gradlew :app:assembleRelease --no-daemon --stacktrace \
+            -PappVersionName="${{ steps.ver.outputs.name }}" \
+            -PappVersionCode="${{ github.run_number }}"
 
       - name: List what was built
         run: ls -lh app/build/outputs/apk/release/
